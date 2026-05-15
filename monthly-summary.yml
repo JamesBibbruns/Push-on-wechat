@@ -1,0 +1,68 @@
+name: 抓取上月统计并推送到企业微信（Playwright版）
+
+on:
+  schedule:
+    - cron: '0 0 1 * *'          # UTC 00:00 = 北京时间 08:00，每月1号触发
+  workflow_dispatch:
+
+jobs:
+  stats:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Python 依赖
+        run: |
+          pip install playwright beautifulsoup4 lxml
+          playwright install chromium
+      - name: 抓取并推送
+        env:
+          WECOM_WEBHOOK_KEY: ${{ secrets.WECOM_WEBHOOK_KEY }}
+          INDEX_URL:         ${{ secrets.INDEX_URL }}
+        shell: python
+        run: |
+          import os, json, requests, sys
+          from playwright.sync_api import sync_playwright
+          from bs4 import BeautifulSoup
+          key     = os.getenv('WECOM_WEBHOOK_KEY')
+          url     = os.getenv('INDEX_URL')
+          webhook = f"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={key}"
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
+              page    = browser.new_page()
+              try:
+                  page.goto(url, wait_until="networkidle", timeout=30000)
+                  page.wait_for_timeout(5000)
+                  html = page.content()
+              except Exception as e:
+                  print('❌ 打开页面失败:', e)
+                  sys.exit(1)
+              finally:
+                  browser.close()
+          soup = BeautifulSoup(html, "lxml")
+          box  = soup.select_one('div.monthly-summary')
+          if not box:
+              print('⚠️  页面中找不到 div.monthly-summary，前 1000 字符：')
+              print(html[:1000])
+              sys.exit(1)
+          h3 = box.find('h3')
+          cards = box.select('div.summary-card')
+          if not h3 or len(cards) != 3:
+              print('⚠️  monthly-summary 内缺少 h3 或 summary-card')
+              sys.exit(1)
+          title = h3.get_text(strip=True)
+          people = cards[0].select_one('.summary-value').get_text(strip=True)
+          people_label = cards[0].select_one('.summary-label').get_text(strip=True)
+          days = cards[1].select_one('.summary-value').get_text(strip=True)
+          days_label = cards[1].select_one('.summary-label').get_text(strip=True)
+          fee = cards[2].select_one('.summary-value').get_text(strip=True)
+          fee_label = cards[2].select_one('.summary-label').get_text(strip=True)
+          md = f"**📊 {title}**\n\n👥 **{people_label}**：{people}\n📅 **{days_label}**：{days}\n🍽️ **{fee_label}**：{fee}"
+          payload = {"msgtype": "markdown", "markdown": {"content": md}}
+          try:
+              resp = requests.post(webhook, json=payload, timeout=10)
+              resp.raise_for_status()
+              print('✅ 推送成功:', resp.text)
+          except Exception as e:
+              print('❌ 推送失败:', e)
+              sys.exit(1)
